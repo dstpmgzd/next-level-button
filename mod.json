@@ -13,7 +13,7 @@
 			"type": "keybind",
 			"name": "Next level key",
 			"description": "Press this key on the level complete screen to do the same as the Next Level button.",
-			"default": "N",
+			"default": "E",
 			"category": "gameplay"
 		},
 		"like-level": {
