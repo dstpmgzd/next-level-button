@@ -1,0 +1,18 @@
+name: Build Geode Mod
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    name: Build Windows
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: geode-sdk/build-geode-mod-docker@v1
+        with:
+          target: win
+          upload: true
