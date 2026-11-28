@@ -5,7 +5,7 @@
 	},
 	"id": "mymods.nextlevelbutton",
 	"name": "Next Level Button",
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"developer": "Me",
 	"description": "Adds a Next Level button to the level complete screen",
 	"settings": {
@@ -13,7 +13,7 @@
 			"type": "keybind",
 			"name": "Next level key",
 			"description": "Press this key on the level complete screen to do the same as the Next Level button.",
-			"default": "E",
+			"default": "N",
 			"category": "gameplay"
 		},
 		"like-level": {
@@ -21,6 +21,19 @@
 			"name": "Like the level",
 			"description": "Like the level you just beat when you use the Next Level button.",
 			"default": true
+		},
+		"start-immediately": {
+			"type": "bool",
+			"name": "Start the level immediately",
+			"description": "After pressing Next, start the next level right away instead of opening its page.",
+			"default": false
+		},
+		"button-style": {
+			"type": "string",
+			"name": "Button style",
+			"description": "How the Next button looks on the level complete screen. None = no button, use the key only.",
+			"default": "Icon",
+			"one-of": ["Icon", "Text", "None"]
 		}
 	}
 }
