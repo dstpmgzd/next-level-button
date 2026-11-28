@@ -2,7 +2,9 @@
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/modify/LevelBrowserLayer.hpp>
+#include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/ui/Notification.hpp>
+#include <chrono>
 #include <functional>
 #include <string>
 #include <utility>
@@ -10,13 +12,6 @@
 using namespace geode::prelude;
 
 namespace {
-
-// ============================================================
-//  The list page the player opened the current level from
-// ============================================================
-
-GJSearchObject* s_search = nullptr;
-CCArray* s_levels = nullptr;
 
 // Keeps exactly one object alive in a slot (releases the old one)
 template <class T>
@@ -31,6 +26,13 @@ void keepOnly(T*& slot, T* value) {
 
     slot = value;
 }
+
+// ============================================================
+//  The list page the player opened the current level from
+// ============================================================
+
+GJSearchObject* s_search = nullptr;
+CCArray* s_levels = nullptr;
 
 // Position of a level (by its ID) inside a list, or -1
 int findLevelIndex(CCArray* levels, int levelID) {
@@ -86,24 +88,78 @@ void showMessage(char const* title, char const* text) {
     FLAlertLayer::create(title, text, "OK")->show();
 }
 
-// Leaves the finished level and opens the page of another level
+// ============================================================
+//  "Jump": the level the game should open after leaving
+//  the finished level
+// ============================================================
+
+GJGameLevel* s_jumpTarget = nullptr;   // the level to open (kept alive)
+int s_jumpFromID = 0;                  // the level that was just finished
+bool s_jumpAutoPlay = false;           // start it right away?
+std::chrono::steady_clock::time_point s_jumpTime;
+
+int s_autoPlayID = 0;                  // the page that should press Play itself
+std::chrono::steady_clock::time_point s_autoPlayTime;
+
+void setJump(GJGameLevel* target, int fromID, bool autoPlay) {
+    keepOnly(s_jumpTarget, target);
+    s_jumpFromID = fromID;
+    s_jumpAutoPlay = autoPlay;
+    s_jumpTime = std::chrono::steady_clock::now();
+}
+
+void clearJump() {
+    keepOnly<GJGameLevel>(s_jumpTarget, nullptr);
+    s_jumpFromID = 0;
+}
+
+// Is there a fresh jump waiting for the page of this level?
+bool jumpIsFor(int levelID) {
+    if (!s_jumpTarget || levelID != s_jumpFromID) {
+        return false;
+    }
+
+    auto age = std::chrono::steady_clock::now() - s_jumpTime;
+
+    return age < std::chrono::seconds(15);
+}
+
+void wantAutoPlay(int levelID) {
+    s_autoPlayID = levelID;
+    s_autoPlayTime = std::chrono::steady_clock::now();
+}
+
+bool autoPlayIsFor(int levelID) {
+    if (s_autoPlayID == 0 || s_autoPlayID != levelID) {
+        return false;
+    }
+
+    auto age = std::chrono::steady_clock::now() - s_autoPlayTime;
+
+    return age < std::chrono::seconds(60);
+}
+
+// Leaves the finished level. The game goes back to the page of that
+// level by itself, and the LevelInfoLayer hooks below turn that page
+// into the page of `next`.
 void openLevelPage(PlayLayer* playLayer, GJGameLevel* next) {
-    // Keep the level alive while scenes are switching
-    Ref<GJGameLevel> target = next;
+    int fromID = 0;
+
+    if (playLayer->m_level) {
+        fromID = playLayer->m_level->m_levelID.value();
+    }
+
+    bool autoPlay = Mod::get()->getSettingValue<bool>("start-immediately");
+
+    setJump(next, fromID, autoPlay);
 
     // The game's own "leave level" routine (stops music, resets state...)
     playLayer->onQuit();
-
-    auto scene = LevelInfoLayer::scene(target.data(), false);
-
-    if (!scene) {
-        return;
-    }
-
-    CCDirector::sharedDirector()->replaceScene(
-        CCTransitionFade::create(0.5f, scene)
-    );
 }
+
+// ============================================================
+//  Button helpers
+// ============================================================
 
 // How wide a button really looks on screen (in game units)
 float visualWidth(CCNode* button) {
@@ -135,6 +191,30 @@ CCMenuItemSpriteExtra* makeIconButton(
 
     if (width > 0.f) {
         sprite->setScale(size / width);
+    }
+
+    return CCMenuItemSpriteExtra::create(sprite, target, callback);
+}
+
+// Green rectangular button with text
+CCMenuItemSpriteExtra* makeTextButton(
+    char const* text,
+    int width,
+    CCObject* target,
+    SEL_MenuHandler callback
+) {
+    auto sprite = ButtonSprite::create(
+        text,
+        width,
+        true,
+        "bigFont.fnt",
+        "GJ_button_01.png",
+        30.f,
+        0.8f
+    );
+
+    if (!sprite) {
+        return nullptr;
     }
 
     return CCMenuItemSpriteExtra::create(sprite, target, callback);
@@ -357,6 +437,95 @@ class $modify(NextLevelBrowserLayer, LevelBrowserLayer) {
 };
 
 // ============================================================
+//  The level page: opens the NEXT level instead of the one
+//  that was just finished, and can press Play by itself
+// ============================================================
+
+class $modify(NextLevelInfoLayer, LevelInfoLayer) {
+    struct Fields {
+        bool entered = false;
+    };
+
+    bool init(GJGameLevel* level, bool challenge) {
+        // The game is about to show the page of the level that was just
+        // finished: build the page of the next level instead
+        if (level && jumpIsFor(level->m_levelID.value())) {
+            Ref<GJGameLevel> target = s_jumpTarget;
+
+            if (s_jumpAutoPlay) {
+                wantAutoPlay(target->m_levelID.value());
+            } else {
+                s_autoPlayID = 0;
+            }
+
+            clearJump();
+
+            return LevelInfoLayer::init(target.data(), challenge);
+        }
+
+        return LevelInfoLayer::init(level, challenge);
+    }
+
+    void onEnterTransitionDidFinish() {
+        LevelInfoLayer::onEnterTransitionDidFinish();
+
+        if (!m_level) {
+            return;
+        }
+
+        // Fallback: the game came back to an already existing page of the
+        // finished level. Replace it with the page of the next level.
+        if (jumpIsFor(m_level->m_levelID.value())) {
+            Ref<GJGameLevel> target = s_jumpTarget;
+
+            if (s_jumpAutoPlay) {
+                wantAutoPlay(target->m_levelID.value());
+            } else {
+                s_autoPlayID = 0;
+            }
+
+            clearJump();
+
+            auto scene = LevelInfoLayer::scene(target.data(), false);
+
+            if (scene) {
+                CCDirector::sharedDirector()->replaceScene(
+                    CCTransitionFade::create(0.5f, scene)
+                );
+            }
+
+            return;
+        }
+
+        m_fields->entered = true;
+        this->tryAutoPlay(false);
+    }
+
+    void levelDownloadFinished(GJGameLevel* level) {
+        LevelInfoLayer::levelDownloadFinished(level);
+
+        if (m_fields->entered) {
+            this->tryAutoPlay(true);
+        }
+    }
+
+    // Presses Play by itself (once the level data is here)
+    void tryAutoPlay(bool justDownloaded) {
+        if (!m_level || !autoPlayIsFor(m_level->m_levelID.value())) {
+            return;
+        }
+
+        if (!justDownloaded && m_level->m_levelString.empty()) {
+            // Still downloading: levelDownloadFinished will call us again
+            return;
+        }
+
+        s_autoPlayID = 0;
+        this->onPlay(nullptr);
+    }
+};
+
+// ============================================================
 //  The "next level" button on the level complete screen
 // ============================================================
 
@@ -376,6 +545,23 @@ class $modify(NextLevelEndLayer, EndLevelLayer) {
             return;
         }
 
+        // The key from the mod settings always works
+        this->addEventListener(
+            KeybindSettingPressedEventV3(Mod::get(), "next-level-key"),
+            [this](Keybind const&, bool down, bool repeat, double) {
+                if (down && !repeat) {
+                    this->onNextLevel(nullptr);
+                }
+            }
+        );
+
+        std::string style = Mod::get()->getSettingValue<std::string>("button-style");
+
+        // "None": no button at all, only the key
+        if (style == "None") {
+            return;
+        }
+
         CCNode* menu = m_mainLayer ? m_mainLayer->getChildByID("button-menu") : nullptr;
 
         if (!menu) {
@@ -390,39 +576,40 @@ class $modify(NextLevelEndLayer, EndLevelLayer) {
             return;
         }
 
-        // Same size as the neighbouring buttons
-        float size = visualWidth(retry);
+        CCMenuItemSpriteExtra* button = nullptr;
 
-        if (size < 20.f || size > 90.f) {
-            size = 56.f;
+        if (style == "Text") {
+            // Green rectangular button with text
+            button = makeTextButton(
+                "Next",
+                90,
+                this,
+                menu_selector(NextLevelEndLayer::onNextLevel)
+            );
+        } else {
+            // Round button, same size as the neighbouring buttons
+            float size = visualWidth(retry);
+
+            if (size < 20.f || size > 90.f) {
+                size = 56.f;
+            }
+
+            button = makeIconButton(
+                "GJ_playBtn2_001.png",
+                size,
+                this,
+                menu_selector(NextLevelEndLayer::onNextLevel)
+            );
         }
-
-        auto button = makeIconButton(
-            "GJ_playBtn2_001.png",
-            size,
-            this,
-            menu_selector(NextLevelEndLayer::onNextLevel)
-        );
 
         if (!button) {
             // Fallback: a plain text button
-            auto sprite = ButtonSprite::create(
+            button = makeTextButton(
                 "Next",
-                60,
-                true,
-                "bigFont.fnt",
-                "GJ_button_01.png",
-                30.f,
-                0.7f
+                90,
+                this,
+                menu_selector(NextLevelEndLayer::onNextLevel)
             );
-
-            if (sprite) {
-                button = CCMenuItemSpriteExtra::create(
-                    sprite,
-                    this,
-                    menu_selector(NextLevelEndLayer::onNextLevel)
-                );
-            }
         }
 
         if (!button) {
@@ -438,16 +625,6 @@ class $modify(NextLevelEndLayer, EndLevelLayer) {
         });
 
         menu->addChild(button);
-
-        // The keybind from the mod settings does the same as the button
-        this->addEventListener(
-            KeybindSettingPressedEventV3(Mod::get(), "next-level-key"),
-            [this](Keybind const&, bool down, bool repeat, double) {
-                if (down && !repeat) {
-                    this->onNextLevel(nullptr);
-                }
-            }
-        );
     }
 
     void onNextLevel(CCObject*) {
