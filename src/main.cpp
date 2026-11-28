@@ -3,6 +3,8 @@
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/modify/LevelBrowserLayer.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <chrono>
 #include <functional>
@@ -89,12 +91,150 @@ void showMessage(char const* title, char const* text) {
 }
 
 // ============================================================
+//  Preloading: the next level and its music
+// ============================================================
+
+// Downloads a custom song (if it is missing)
+void prefetchSong(int songID) {
+    if (songID <= 0) {
+        return;
+    }
+
+    auto music = MusicDownloadManager::sharedState();
+
+    if (music->isSongDownloaded(songID)) {
+        return;
+    }
+
+    if (music->getSongInfoObject(songID)) {
+        music->downloadSong(songID);
+    } else {
+        // Gets the song info first and then downloads the song
+        music->getSongInfo(songID, true);
+    }
+}
+
+// Songs written as numbers separated by commas, like "123,456"
+void prefetchSongList(std::string const& list) {
+    int value = 0;
+    int digits = 0;
+
+    for (char c : list) {
+        if (c >= '0' && c <= '9') {
+            if (digits < 9) {
+                value = value * 10 + (c - '0');
+                digits++;
+            }
+        } else {
+            if (digits > 0) {
+                prefetchSong(value);
+            }
+
+            value = 0;
+            digits = 0;
+        }
+    }
+
+    if (digits > 0) {
+        prefetchSong(value);
+    }
+}
+
+// Songs of a level whose data has been downloaded
+void prefetchLevelSongs(GJGameLevel* level) {
+    prefetchSong(level->m_songID);
+    prefetchSongList(level->m_songIDs);
+}
+
+// Downloads a level in the background; when its data arrives, the
+// songs it needs are downloaded too
+class LevelPrefetcher : public CCObject, public LevelDownloadDelegate {
+public:
+    inline static LevelPrefetcher* s_current = nullptr;
+
+    ~LevelPrefetcher() {
+        this->detach();
+    }
+
+    // Stops listening to the game's level manager
+    void detach() {
+        auto manager = GameLevelManager::sharedState();
+
+        if (manager->m_levelDownloadDelegate ==
+            static_cast<LevelDownloadDelegate*>(this)) {
+            manager->m_levelDownloadDelegate = nullptr;
+        }
+    }
+
+    static void start(GJGameLevel* level) {
+        auto manager = GameLevelManager::sharedState();
+        int id = level->m_levelID.value();
+
+        // The song from the list data can be requested right away
+        prefetchSong(level->m_songID);
+
+        if (manager->hasDownloadedLevel(id)) {
+            // The level data is already here: only the extra songs are needed
+            if (auto saved = manager->getSavedLevel(id)) {
+                prefetchLevelSongs(saved);
+            }
+
+            return;
+        }
+
+        auto prefetcher = new LevelPrefetcher();
+
+        // Releases (and detaches) the previous one
+        keepOnly(s_current, prefetcher);
+        prefetcher->release();
+
+        manager->m_levelDownloadDelegate = prefetcher;
+        manager->downloadLevel(id, false, 0);
+    }
+
+    void levelDownloadFinished(GJGameLevel* level) override {
+        this->detach();
+
+        if (level) {
+            prefetchLevelSongs(level);
+        }
+    }
+
+    void levelDownloadFailed(int) override {
+        this->detach();
+    }
+};
+
+// While a level is played: preload the next unbeaten level of the list
+void prefetchNextLevel(GJGameLevel* current) {
+    if (!current || !Mod::get()->getSettingValue<bool>("prefetch-next")) {
+        return;
+    }
+
+    int id = current->m_levelID.value();
+
+    if (id <= 0) {
+        return;
+    }
+
+    int index = findLevelIndex(s_levels, id);
+
+    if (index < 0) {
+        return;
+    }
+
+    if (auto next = firstUnbeaten(s_levels, index + 1)) {
+        LevelPrefetcher::start(next);
+    }
+}
+
+// ============================================================
 //  "Jump": the level the game should open after leaving
 //  the finished level
 // ============================================================
 
 GJGameLevel* s_jumpTarget = nullptr;   // the level to open (kept alive)
-int s_jumpFromID = 0;                  // the level that was just finished
+int s_jumpFromID = 0;                  // the level that was just left
 bool s_jumpAutoPlay = false;           // start it right away?
 std::chrono::steady_clock::time_point s_jumpTime;
 
@@ -139,7 +279,7 @@ bool autoPlayIsFor(int levelID) {
     return age < std::chrono::seconds(60);
 }
 
-// Leaves the finished level. The game goes back to the page of that
+// Leaves the current level. The game goes back to the page of that
 // level by itself, and the LevelInfoLayer hooks below turn that page
 // into the page of `next`.
 void openLevelPage(PlayLayer* playLayer, GJGameLevel* next) {
@@ -151,7 +291,21 @@ void openLevelPage(PlayLayer* playLayer, GJGameLevel* next) {
 
     bool autoPlay = Mod::get()->getSettingValue<bool>("start-immediately");
 
-    setJump(next, fromID, autoPlay);
+    GJGameLevel* target = next;
+
+    // If the next level was preloaded, use the downloaded copy
+    if (Mod::get()->getSettingValue<bool>("prefetch-next")) {
+        auto manager = GameLevelManager::sharedState();
+        int nextID = next->m_levelID.value();
+
+        if (manager->hasDownloadedLevel(nextID)) {
+            if (auto saved = manager->getSavedLevel(nextID)) {
+                target = saved;
+            }
+        }
+    }
+
+    setJump(target, fromID, autoPlay);
 
     // The game's own "leave level" routine (stops music, resets state...)
     playLayer->onQuit();
@@ -410,6 +564,104 @@ public:
     }
 };
 
+// ============================================================
+//  The "next level" action (used by the buttons and the keys)
+// ============================================================
+
+// likeLevel: true on the level complete screen, false in the pause menu
+void goToNextLevel(PlayLayer* playLayerPtr, bool likeLevel) {
+    if (!playLayerPtr || !playLayerPtr->m_level) {
+        return;
+    }
+
+    // Already looking for a level
+    if (NextPageLoader::isBusy()) {
+        return;
+    }
+
+    int currentID = playLayerPtr->m_level->m_levelID.value();
+
+    if (currentID <= 0) {
+        return;
+    }
+
+    // 1. Like the level that was just beaten (once, if enabled)
+    if (likeLevel && Mod::get()->getSettingValue<bool>("like-level")) {
+        auto manager = GameLevelManager::sharedState();
+
+        if (!manager->hasLikedItemFullCheck(LikeItemType::Level, currentID, 0)) {
+            manager->likeItem(LikeItemType::Level, currentID, true, 0);
+        }
+    }
+
+    // 2. Which list did the player come from?
+    int index = findLevelIndex(s_levels, currentID);
+
+    if (index < 0 || !s_search) {
+        showMessage(
+            "Next Level",
+            "This level was not opened from a level list, so there is "
+            "no list to continue. Open levels from a search or list "
+            "page to use this button."
+        );
+        return;
+    }
+
+    Ref<PlayLayer> playLayer = playLayerPtr;
+
+    // 3. Next unbeaten level on the same page?
+    if (auto next = firstUnbeaten(s_levels, index + 1)) {
+        openLevelPage(playLayer.data(), next);
+        return;
+    }
+
+    // 4. Look through the following pages
+    Ref<Notification> note = Notification::create(
+        "Looking for the next level...",
+        NotificationIcon::Loading,
+        0.f
+    );
+
+    note->show();
+
+    NextPageLoader::start(
+        s_search,
+        [playLayer, note](GJGameLevel* found, LoadResult result) {
+            note->hide();
+
+            if (result == LoadResult::Cancelled) {
+                return;
+            }
+
+            PlayLayer* layer = playLayer.data();
+
+            // The player already left this screen
+            if (!layer || !layer->isRunning()) {
+                return;
+            }
+
+            if (found) {
+                openLevelPage(layer, found);
+                return;
+            }
+
+            if (result == LoadResult::Failed) {
+                showMessage(
+                    "Next Level",
+                    "Could not load the next page of the list. You may "
+                    "be offline, or the list may have ended."
+                );
+                return;
+            }
+
+            showMessage(
+                "No More Levels",
+                "There are no more unbeaten levels in this list."
+            );
+        }
+    );
+}
+
 } // namespace
 
 // ============================================================
@@ -437,8 +689,24 @@ class $modify(NextLevelBrowserLayer, LevelBrowserLayer) {
 };
 
 // ============================================================
+//  When a level starts: preload the next one
+// ============================================================
+
+class $modify(NextLevelPlayLayer, PlayLayer) {
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) {
+            return false;
+        }
+
+        prefetchNextLevel(level);
+
+        return true;
+    }
+};
+
+// ============================================================
 //  The level page: opens the NEXT level instead of the one
-//  that was just finished, and can press Play by itself
+//  that was just left, and can press Play by itself
 // ============================================================
 
 class $modify(NextLevelInfoLayer, LevelInfoLayer) {
@@ -448,7 +716,7 @@ class $modify(NextLevelInfoLayer, LevelInfoLayer) {
 
     bool init(GJGameLevel* level, bool challenge) {
         // The game is about to show the page of the level that was just
-        // finished: build the page of the next level instead
+        // left: build the page of the next level instead
         if (level && jumpIsFor(level->m_levelID.value())) {
             Ref<GJGameLevel> target = s_jumpTarget;
 
@@ -474,7 +742,7 @@ class $modify(NextLevelInfoLayer, LevelInfoLayer) {
         }
 
         // Fallback: the game came back to an already existing page of the
-        // finished level. Replace it with the page of the next level.
+        // level that was left. Replace it with the page of the next level.
         if (jumpIsFor(m_level->m_levelID.value())) {
             Ref<GJGameLevel> target = s_jumpTarget;
 
@@ -628,95 +896,81 @@ class $modify(NextLevelEndLayer, EndLevelLayer) {
     }
 
     void onNextLevel(CCObject*) {
-        if (!m_playLayer || !m_playLayer->m_level) {
+        goToNextLevel(m_playLayer, true);
+    }
+};
+
+// ============================================================
+//  The "next level" button in the pause menu
+// ============================================================
+
+class $modify(NextLevelPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+
+        auto playLayer = PlayLayer::get();
+
+        if (!playLayer || !playLayer->m_level) {
             return;
         }
 
-        // Already looking for a level
-        if (NextPageLoader::isBusy()) {
+        // Only for online levels
+        if (playLayer->m_level->m_levelID.value() <= 0) {
             return;
         }
 
-        int currentID = m_playLayer->m_level->m_levelID.value();
+        // The pause key from the mod settings always works
+        this->addEventListener(
+            KeybindSettingPressedEventV3(Mod::get(), "pause-next-key"),
+            [this](Keybind const&, bool down, bool repeat, double) {
+                if (down && !repeat) {
+                    this->onNextLevel(nullptr);
+                }
+            }
+        );
 
-        if (currentID <= 0) {
+        if (!Mod::get()->getSettingValue<bool>("pause-button")) {
             return;
         }
 
-        // 1. Like the level that was just beaten (once, if enabled)
-        if (Mod::get()->getSettingValue<bool>("like-level")) {
-            auto manager = GameLevelManager::sharedState();
+        // The column of small buttons on the left side
+        CCNode* mainLayer = this->getChildByID("main-layer");
+        CCNode* column = mainLayer ? mainLayer->getChildByID("left-button-menu") : nullptr;
 
-            if (!manager->hasLikedItemFullCheck(LikeItemType::Level, currentID, 0)) {
-                manager->likeItem(LikeItemType::Level, currentID, true, 0);
+        if (!column || !column->getLayout()) {
+            return;
+        }
+
+        // Same size as the neighbouring buttons
+        float size = 26.f;
+
+        if (auto reference = column->getChildByIndex(0)) {
+            float referenceWidth = visualWidth(reference);
+
+            if (referenceWidth >= 16.f && referenceWidth <= 44.f) {
+                size = referenceWidth;
             }
         }
 
-        // 2. Which list did the player come from?
-        int index = findLevelIndex(s_levels, currentID);
+        auto button = makeIconButton(
+            "GJ_playBtn2_001.png",
+            size,
+            this,
+            menu_selector(NextLevelPauseLayer::onNextLevel)
+        );
 
-        if (index < 0 || !s_search) {
-            showMessage(
-                "Next Level",
-                "This level was not opened from a level list, so there is "
-                "no list to continue. Open levels from a search or list "
-                "page to use this button."
-            );
+        if (!button) {
             return;
         }
 
-        Ref<PlayLayer> playLayer = m_playLayer;
+        button->setID("next-level-button"_spr);
 
-        // 3. Next unbeaten level on the same page?
-        if (auto next = firstUnbeaten(s_levels, index + 1)) {
-            openLevelPage(playLayer.data(), next);
-            return;
-        }
+        // The lowest z-order goes first = the top of the column
+        column->addChild(button, -100);
+        column->updateLayout();
+    }
 
-        // 4. Look through the following pages
-        Ref<Notification> note = Notification::create(
-            "Looking for the next level...",
-            NotificationIcon::Loading,
-            0.f
-        );
-
-        note->show();
-
-        NextPageLoader::start(
-            s_search,
-            [playLayer, note](GJGameLevel* found, LoadResult result) {
-                note->hide();
-
-                if (result == LoadResult::Cancelled) {
-                    return;
-                }
-
-                PlayLayer* layer = playLayer.data();
-
-                // The player already left this screen
-                if (!layer || !layer->isRunning()) {
-                    return;
-                }
-
-                if (found) {
-                    openLevelPage(layer, found);
-                    return;
-                }
-
-                if (result == LoadResult::Failed) {
-                    showMessage(
-                        "Next Level",
-                        "Could not load the next page of the list. You may "
-                        "be offline, or the list may have ended."
-                    );
-                    return;
-                }
-
-                showMessage(
-                    "No More Levels",
-                    "There are no more unbeaten levels in this list."
-                );
-            }
-        );
+    void onNextLevel(CCObject*) {
+        goToNextLevel(PlayLayer::get(), false);
     }
 };
