@@ -5,7 +5,7 @@
 	},
 	"id": "mymods.nextlevelbutton",
 	"name": "Next Level Button",
-	"version": "v1.2.0",
+	"version": "v1.3.0",
 	"developer": "Me",
 	"description": "Adds a Next Level button to the level complete screen and the pause menu",
 	"settings": {
@@ -38,7 +38,13 @@
 		"prefetch-next": {
 			"type": "bool",
 			"name": "Preload next level",
-			"description": "While you play, download the next unbeaten level of the list and its songs, so it opens instantly. Works when that level is on the same page of the list.",
+			"description": "While you play, find the next unbeaten level of the list (even on a later page) and download it and its songs in the background.",
+			"default": true
+		},
+		"rated-only": {
+			"type": "bool",
+			"name": "Only rated levels",
+			"description": "The buttons and keys work only on rated levels (with stars or moons), and unrated levels are skipped when looking for the next level.",
 			"default": true
 		},
 		"pause-button": {
@@ -52,6 +58,13 @@
 			"name": "Pause menu next key",
 			"description": "Press this key in the pause menu to skip to the next unbeaten level of the list.",
 			"default": "M",
+			"category": "gameplay"
+		},
+		"play-level-key": {
+			"type": "keybind",
+			"name": "Play level key",
+			"description": "Press this key on a level page to start the level (like the Space key).",
+			"default": "P",
 			"category": "gameplay"
 		}
 	}
