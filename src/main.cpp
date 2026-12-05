@@ -6,12 +6,17 @@
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/ShareCommentLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <random>
+#include <set>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -32,6 +37,42 @@ void keepOnly(T*& slot, T* value) {
 
     slot = value;
 }
+
+// Runs a function once, after a delay
+class DelayedCall : public CCObject {
+public:
+    std::function<void()> m_call;
+
+    static void run(float seconds, std::function<void()> call) {
+        auto delayed = new DelayedCall();
+        delayed->m_call = std::move(call);
+
+        CCDirector::sharedDirector()->getScheduler()->scheduleSelector(
+            schedule_selector(DelayedCall::fire),
+            delayed,
+            seconds,
+            0,
+            0.f,
+            false
+        );
+    }
+
+    void fire(float) {
+        CCDirector::sharedDirector()->getScheduler()->unscheduleSelector(
+            schedule_selector(DelayedCall::fire),
+            this
+        );
+
+        auto call = std::move(m_call);
+        m_call = nullptr;
+
+        if (call) {
+            call();
+        }
+
+        this->release();
+    }
+};
 
 // ============================================================
 //  The list the player opened the current level from
@@ -97,14 +138,16 @@ bool ratedOnly() {
     return Mod::get()->getSettingValue<bool>("rated-only");
 }
 
-// A level is rated when it has stars (or moons)
-bool isRated(GJGameLevel* level) {
+// Stars (or moons) of a level
+int levelStars(GJGameLevel* level) {
     if (!level) {
-        return false;
+        return 0;
     }
 
-    if (level->m_stars.value() > 0) {
-        return true;
+    int stars = level->m_stars.value();
+
+    if (stars > 0) {
+        return stars;
     }
 
     // A downloaded copy may miss the rating: look at the list entry
@@ -115,12 +158,17 @@ bool isRated(GJGameLevel* level) {
             s_levels->objectAtIndex(static_cast<unsigned int>(index))
         );
 
-        if (entry && entry->m_stars.value() > 0) {
-            return true;
+        if (entry) {
+            return entry->m_stars.value();
         }
     }
 
-    return false;
+    return 0;
+}
+
+// A level is rated when it has stars (or moons)
+bool isRated(GJGameLevel* level) {
+    return levelStars(level) > 0;
 }
 
 // Should the mod's buttons and keys work for this level?
@@ -130,6 +178,25 @@ bool featureAllowed(GJGameLevel* level) {
     }
 
     return !ratedOnly() || isRated(level);
+}
+
+// Practice mode, a start position or a test run: not a real completion
+bool isPracticeOrStartPos(PlayLayer* playLayer) {
+    if (!playLayer) {
+        return true;
+    }
+
+    return playLayer->m_isPracticeMode ||
+           playLayer->m_isTestMode ||
+           playLayer->m_startPosObject != nullptr;
+}
+
+// Can the Next action be used right now?
+bool canUseNext(PlayLayer* playLayer) {
+    return playLayer &&
+           playLayer->m_level &&
+           featureAllowed(playLayer->m_level) &&
+           !isPracticeOrStartPos(playLayer);
 }
 
 // First level (starting from `from`) that the player has not completed yet
@@ -226,40 +293,233 @@ std::vector<int> parseNumbers(std::string const& text) {
     return result;
 }
 
-std::map<int, std::chrono::steady_clock::time_point> s_songRequests;
+// Downloads custom songs reliably: it asks the game for them, listens to
+// the game's answers, and asks again (a few times) if a song does not arrive
+class SongPrefetcher : public CCObject, public MusicDownloadDelegate {
+public:
+    struct State {
+        int attempts = 0;
+        std::chrono::steady_clock::time_point added;
+        std::chrono::steady_clock::time_point lastRequest;   // epoch = never
+    };
 
-// Downloads a custom song (if it is missing). The same song is not
-// requested again for 20 seconds, but it is requested again after that
-// if it still has not arrived.
+    std::map<int, State> m_wanted;
+    std::set<int> m_seen;     // songs that were on the disk at some moment
+    bool m_ticking = false;
+
+    static SongPrefetcher* get() {
+        static SongPrefetcher* instance = nullptr;
+
+        if (!instance) {
+            // Lives as long as the game does
+            instance = new SongPrefetcher();
+            MusicDownloadManager::sharedState()->addMusicDownloadDelegate(instance);
+        }
+
+        return instance;
+    }
+
+    // The mod wants this song on the disk
+    void want(int id) {
+        if (id <= 0) {
+            return;
+        }
+
+        auto music = MusicDownloadManager::sharedState();
+
+        if (music->isSongDownloaded(id)) {
+            m_seen.insert(id);
+            return;
+        }
+
+        if (m_seen.count(id) > 0) {
+            log::warn(
+                "Next Level Button: song {} was on the disk earlier but is missing now",
+                id
+            );
+            m_seen.erase(id);
+        }
+
+        auto found = m_wanted.find(id);
+
+        if (found == m_wanted.end()) {
+            State state;
+            state.added = std::chrono::steady_clock::now();
+
+            found = m_wanted.emplace(id, state).first;
+            this->requestNow(id, found->second);
+        }
+
+        this->startTicking();
+    }
+
+    // Asks the game to get the song
+    void requestNow(int id, State& state) {
+        auto music = MusicDownloadManager::sharedState();
+
+        state.lastRequest = std::chrono::steady_clock::now();
+        state.attempts += 1;
+
+        // The game is already busy with this song
+        if (music->isRunningActionForSongID(id)) {
+            log::info(
+                "Next Level Button: song {} is already being handled by the game",
+                id
+            );
+            return;
+        }
+
+        auto info = music->getSongInfoObject(id);
+
+        if (info && !info->m_songUrl.empty()) {
+            log::info(
+                "Next Level Button: downloading song {} (try {})",
+                id,
+                state.attempts
+            );
+            music->downloadSong(id);
+        } else {
+            // No download link yet: ask for the song info first
+            log::info(
+                "Next Level Button: asking the game for the info of song {} (try {})",
+                id,
+                state.attempts
+            );
+            music->getSongInfo(id, true);
+        }
+    }
+
+    void startTicking() {
+        if (m_ticking) {
+            return;
+        }
+
+        m_ticking = true;
+
+        CCDirector::sharedDirector()->getScheduler()->scheduleSelector(
+            schedule_selector(SongPrefetcher::tick),
+            this,
+            1.0f,
+            false
+        );
+    }
+
+    void stopTicking() {
+        if (!m_ticking) {
+            return;
+        }
+
+        m_ticking = false;
+
+        CCDirector::sharedDirector()->getScheduler()->unscheduleSelector(
+            schedule_selector(SongPrefetcher::tick),
+            this
+        );
+    }
+
+    // Once a second: check the wanted songs and ask again if needed
+    void tick(float) {
+        auto music = MusicDownloadManager::sharedState();
+        auto now = std::chrono::steady_clock::now();
+
+        for (auto it = m_wanted.begin(); it != m_wanted.end();) {
+            int id = it->first;
+            State& state = it->second;
+
+            if (music->isSongDownloaded(id)) {
+                log::info("Next Level Button: song {} is on the disk", id);
+                m_seen.insert(id);
+                it = m_wanted.erase(it);
+                continue;
+            }
+
+            if (state.attempts >= 8 ||
+                now - state.added > std::chrono::seconds(120)) {
+                log::warn("Next Level Button: giving up on song {}", id);
+                it = m_wanted.erase(it);
+                continue;
+            }
+
+            if (now - state.lastRequest > std::chrono::seconds(10)) {
+                this->requestNow(id, state);
+            }
+
+            ++it;
+        }
+
+        if (m_wanted.empty()) {
+            this->stopTicking();
+        }
+    }
+
+    // ---------- Answers from the game ----------
+
+    void loadSongInfoFinished(SongInfoObject* object) override {
+        if (!object) {
+            return;
+        }
+
+        auto found = m_wanted.find(object->m_songID);
+
+        if (found == m_wanted.end()) {
+            return;
+        }
+
+        log::info("Next Level Button: got the info of song {}", object->m_songID);
+
+        // Ask again at the next tick (now the download link is known)
+        found->second.lastRequest = std::chrono::steady_clock::time_point{};
+    }
+
+    void loadSongInfoFailed(int id, GJSongError error) override {
+        auto found = m_wanted.find(id);
+
+        if (found == m_wanted.end()) {
+            return;
+        }
+
+        log::warn(
+            "Next Level Button: could not get the info of song {} (error {})",
+            id,
+            static_cast<int>(error)
+        );
+
+        found->second.lastRequest = std::chrono::steady_clock::time_point{};
+    }
+
+    void downloadSongStarted(int id) override {
+        if (m_wanted.count(id) > 0) {
+            log::info("Next Level Button: the download of song {} started", id);
+        }
+    }
+
+    void downloadSongFinished(int id) override {
+        if (m_wanted.count(id) > 0) {
+            log::info("Next Level Button: song {} finished downloading", id);
+            m_seen.insert(id);
+        }
+    }
+
+    void downloadSongFailed(int id, GJSongError error) override {
+        auto found = m_wanted.find(id);
+
+        if (found == m_wanted.end()) {
+            return;
+        }
+
+        log::warn(
+            "Next Level Button: the download of song {} failed (error {})",
+            id,
+            static_cast<int>(error)
+        );
+
+        found->second.lastRequest = std::chrono::steady_clock::time_point{};
+    }
+};
+
+// Wants a custom song on the disk
 void prefetchSong(int songID) {
-    if (songID <= 0) {
-        return;
-    }
-
-    auto music = MusicDownloadManager::sharedState();
-
-    if (music->isSongDownloaded(songID)) {
-        return;
-    }
-
-    auto now = std::chrono::steady_clock::now();
-    auto found = s_songRequests.find(songID);
-
-    if (found != s_songRequests.end() &&
-        now - found->second < std::chrono::seconds(20)) {
-        return;
-    }
-
-    s_songRequests[songID] = now;
-
-    log::info("Next Level Button: requesting song {}", songID);
-
-    if (music->getSongInfoObject(songID)) {
-        music->downloadSong(songID);
-    } else {
-        // Gets the song info first and then downloads the song
-        music->getSongInfo(songID, true);
-    }
+    SongPrefetcher::get()->want(songID);
 }
 
 // All custom songs a level needs (that are known at this moment)
@@ -762,39 +1022,294 @@ public:
 };
 
 // ============================================================
+//  Likes and difficulty votes
+// ============================================================
+
+void likeAndRate(GJGameLevel* level) {
+    auto manager = GameLevelManager::sharedState();
+    int id = level->m_levelID.value();
+
+    if (Mod::get()->getSettingValue<bool>("like-level")) {
+        if (!manager->hasLikedItemFullCheck(LikeItemType::Level, id, 0)) {
+            manager->likeItem(LikeItemType::Level, id, true, 0);
+        }
+    }
+
+    if (Mod::get()->getSettingValue<bool>("rate-level")) {
+        if (!manager->hasRatedLevelStars(id)) {
+            static std::mt19937 generator{std::random_device{}()};
+            std::uniform_int_distribution<int> distribution(1, 10);
+
+            int rating = distribution(generator);
+
+            log::info("Next Level Button: rating level {} with {}", id, rating);
+
+            manager->rateStars(id, rating);
+        }
+    }
+}
+
+// ============================================================
+//  Auto comment
+// ============================================================
+
+ShareCommentLayer* s_commentLayer = nullptr;   // the invisible comment window
+std::function<void()> s_afterComment;          // what to do after the comment
+
+void replaceAll(std::string& text, std::string const& from, std::string const& to) {
+    if (from.empty()) {
+        return;
+    }
+
+    size_t position = 0;
+
+    while ((position = text.find(from, position)) != std::string::npos) {
+        text.replace(position, from.size(), to);
+        position += to.size();
+    }
+}
+
+// Cuts a UTF-8 text to at most `maxChars` characters
+std::string truncateUtf8(std::string const& text, size_t maxChars) {
+    size_t chars = 0;
+
+    for (size_t i = 0; i < text.size(); i++) {
+        // A byte that is not a continuation byte starts a new character
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) {
+            if (chars == maxChars) {
+                return text.substr(0, i);
+            }
+
+            chars++;
+        }
+    }
+
+    return text;
+}
+
+// The comment from the settings, with {stars}, {name} and {id} filled in
+std::string buildCommentText(GJGameLevel* level) {
+    std::string text = Mod::get()->getSettingValue<std::string>("comment-text");
+
+    replaceAll(text, "{stars}", std::to_string(levelStars(level)));
+    replaceAll(text, "{name}", level->m_levelName);
+    replaceAll(text, "{id}", std::to_string(level->m_levelID.value()));
+
+    // Remove spaces at both ends
+    auto begin = text.find_first_not_of(" \t\r\n");
+
+    if (begin == std::string::npos) {
+        return "";
+    }
+
+    auto end = text.find_last_not_of(" \t\r\n");
+
+    return truncateUtf8(text.substr(begin, end - begin + 1), 100);
+}
+
+// The comment is over (posted, failed or timed out): go on
+void finishComment() {
+    auto next = std::move(s_afterComment);
+    s_afterComment = nullptr;
+
+    if (s_commentLayer) {
+        ShareCommentLayer* layer = s_commentLayer;
+        s_commentLayer = nullptr;
+
+        // Released at the end of the frame, so the game can still use it now
+        layer->autorelease();
+    }
+
+    if (next) {
+        next();
+    }
+}
+
+// Posts the comment using the game's own comment window (it is never
+// shown). Returns false if no comment is going to be posted. `then` is
+// called when the comment is done.
+bool startComment(GJGameLevel* level, std::function<void()> then) {
+    if (!Mod::get()->getSettingValue<bool>("auto-comment")) {
+        return false;
+    }
+
+    std::string text = buildCommentText(level);
+
+    if (text.empty()) {
+        return false;
+    }
+
+    int id = level->m_levelID.value();
+
+    auto layer = ShareCommentLayer::create("Comment", 100, CommentType::Level, id, "");
+
+    if (!layer || !layer->m_commentInput) {
+        return false;
+    }
+
+    layer->retain();
+    s_commentLayer = layer;
+    s_afterComment = std::move(then);
+
+    layer->m_commentInput->setString(text);
+    layer->m_percentEnabled = true;
+    layer->m_percent = 100;
+    layer->updatePercentLabel();
+
+    log::info("Next Level Button: posting a comment on level {}", id);
+
+    // The same as pressing the "Post" button
+    layer->onShare(nullptr);
+
+    // The game did not start an upload (for example: you are not logged in)
+    if (!layer->m_uploadPopup) {
+        log::warn("Next Level Button: the game did not start posting the comment");
+        finishComment();
+        return true;
+    }
+
+    // If the game never answers, go on anyway
+    DelayedCall::run(12.f, [layer]() {
+        if (s_commentLayer == layer) {
+            finishComment();
+        }
+    });
+
+    return true;
+}
+
+// Called by the hook below when the game answered about an upload
+void onCommentLayerAnswered(ShareCommentLayer* layer) {
+    if (layer && layer == s_commentLayer) {
+        finishComment();
+    }
+}
+
+// ============================================================
+//  Deleting the level / its music after it was beaten
+// ============================================================
+
+int s_completedID = 0;   // the last level that was beaten in a normal run
+
+void removeSongFile(int songID) {
+    auto music = MusicDownloadManager::sharedState();
+    std::string path = music->pathForSong(songID);
+
+    if (path.empty()) {
+        return;
+    }
+
+    std::u8string utf8(reinterpret_cast<char8_t const*>(path.data()), path.size());
+    std::error_code error;
+
+    bool removed = std::filesystem::remove(std::filesystem::path(utf8), error);
+
+    if (error) {
+        log::warn(
+            "Next Level Button: could not delete song {}: {}",
+            songID,
+            error.message()
+        );
+    } else if (removed) {
+        log::info("Next Level Button: deleted song {}", songID);
+    }
+}
+
+void deleteDownloadedLevel(int levelID) {
+    auto manager = GameLevelManager::sharedState();
+
+    if (!manager->hasDownloadedLevel(levelID)) {
+        return;
+    }
+
+    if (auto saved = manager->getSavedLevel(levelID)) {
+        log::info("Next Level Button: deleting level {} from the downloaded levels", levelID);
+        manager->deleteLevel(saved);
+    }
+}
+
+// Called when the player leaves a level (any way)
+void handleLeavingLevel(PlayLayer* playLayer) {
+    if (!playLayer || !playLayer->m_level) {
+        return;
+    }
+
+    GJGameLevel* level = playLayer->m_level;
+    int id = level->m_levelID.value();
+
+    // Only for levels that were really beaten
+    if (id <= 0 || s_completedID != id) {
+        return;
+    }
+
+    s_completedID = 0;
+
+    bool removeLevel = Mod::get()->getSettingValue<bool>("delete-level");
+    bool removeMusic = Mod::get()->getSettingValue<bool>("delete-music");
+
+    if (!removeLevel && !removeMusic) {
+        return;
+    }
+
+    // Songs of this level
+    std::vector<int> songs;
+
+    if (removeMusic) {
+        if (level->m_songID > 0) {
+            songs.push_back(level->m_songID);
+        }
+
+        for (int song : parseNumbers(level->m_songIDs)) {
+            if (song > 0) {
+                songs.push_back(song);
+            }
+        }
+    }
+
+    // Songs that the next level needs must stay
+    std::set<int> keep;
+
+    if (s_jumpTarget) {
+        if (s_jumpTarget->m_songID > 0) {
+            keep.insert(s_jumpTarget->m_songID);
+        }
+
+        for (int song : parseNumbers(s_jumpTarget->m_songIDs)) {
+            keep.insert(song);
+        }
+    }
+
+    // A moment later, when the level is no longer in use
+    DelayedCall::run(2.5f, [id, removeLevel, songs, keep]() {
+        if (removeLevel) {
+            deleteDownloadedLevel(id);
+        }
+
+        auto& wanted = SongPrefetcher::get()->m_wanted;
+
+        for (int song : songs) {
+            if (keep.count(song) > 0 || wanted.count(song) > 0) {
+                continue;
+            }
+
+            removeSongFile(song);
+        }
+    });
+}
+
+// ============================================================
 //  The "next level" action (used by the buttons and the keys)
 // ============================================================
 
-// likeLevel: true on the level complete screen, false in the pause menu
-void goToNextLevel(PlayLayer* playLayerPtr, bool likeLevel) {
+// Finds the next level and goes there
+void navigateToNext(PlayLayer* playLayerPtr) {
     if (!playLayerPtr || !playLayerPtr->m_level) {
         return;
     }
 
-    GJGameLevel* current = playLayerPtr->m_level;
-    int currentID = current->m_levelID.value();
+    int currentID = playLayerPtr->m_level->m_levelID.value();
 
-    if (!featureAllowed(current)) {
-        return;
-    }
-
-    // Already waiting for a search
-    if (auto running = NextPageLoader::current()) {
-        if (running->m_done) {
-            return;
-        }
-    }
-
-    // 1. Like the level that was just beaten (once, if enabled)
-    if (likeLevel && Mod::get()->getSettingValue<bool>("like-level")) {
-        auto manager = GameLevelManager::sharedState();
-
-        if (!manager->hasLikedItemFullCheck(LikeItemType::Level, currentID, 0)) {
-            manager->likeItem(LikeItemType::Level, currentID, true, 0);
-        }
-    }
-
-    // 2. Which list did the player come from?
+    // Which list did the player come from?
     int index = findLevelIndex(s_levels, currentID);
 
     if (index < 0) {
@@ -809,13 +1324,13 @@ void goToNextLevel(PlayLayer* playLayerPtr, bool likeLevel) {
 
     Ref<PlayLayer> playLayer = playLayerPtr;
 
-    // 3. Next unbeaten level on the same page?
+    // 1. Next unbeaten level on the same page?
     if (auto next = firstUnbeaten(s_levels, index + 1)) {
         openLevelPage(playLayer.data(), next);
         return;
     }
 
-    // 4. The background search already has an answer
+    // 2. The background search already has an answer
     if (s_aheadFromID == currentID) {
         if (s_aheadState == AheadState::Found && s_aheadLevel) {
             commitAhead();
@@ -843,7 +1358,7 @@ void goToNextLevel(PlayLayer* playLayerPtr, bool likeLevel) {
         return;
     }
 
-    // 5. Look through the following pages
+    // 3. Look through the following pages
     Ref<Notification> note = Notification::create(
         "Looking for the next level...",
         NotificationIcon::Loading,
@@ -906,15 +1421,53 @@ void goToNextLevel(PlayLayer* playLayerPtr, bool likeLevel) {
     NextPageLoader::start(s_search, currentID, done, 30);
 }
 
+// completed: true on the level complete screen, false in the pause menu
+void goToNextLevel(PlayLayer* playLayerPtr, bool completed) {
+    if (!canUseNext(playLayerPtr)) {
+        return;
+    }
+
+    // Busy: a comment is being posted
+    if (s_commentLayer) {
+        return;
+    }
+
+    // Busy: waiting for a search
+    if (auto running = NextPageLoader::current()) {
+        if (running->m_done) {
+            return;
+        }
+    }
+
+    GJGameLevel* current = playLayerPtr->m_level;
+    Ref<PlayLayer> playLayer = playLayerPtr;
+
+    if (completed) {
+        // Like and vote (these only send a request)
+        likeAndRate(current);
+
+        // The comment is posted first, then the player moves on
+        bool commenting = startComment(current, [playLayer]() {
+            PlayLayer* layer = playLayer.data();
+
+            if (layer && layer->isRunning()) {
+                navigateToNext(layer);
+            }
+        });
+
+        if (commenting) {
+            return;
+        }
+    }
+
+    navigateToNext(playLayerPtr);
+}
+
 // ============================================================
 //  When a level starts: find and preload the next one
 // ============================================================
 
 void prefetchNextLevel(GJGameLevel* current) {
-    // Old results and searches belong to the previous level
-    clearAhead();
-    NextPageLoader::cancelCurrent();
-
     if (!current || !Mod::get()->getSettingValue<bool>("prefetch-next")) {
         return;
     }
@@ -924,6 +1477,14 @@ void prefetchNextLevel(GJGameLevel* current) {
     }
 
     int id = current->m_levelID.value();
+
+    // Results and searches of other levels are outdated
+    if (s_aheadFromID != id) {
+        clearAhead();
+    }
+
+    NextPageLoader::cancelStale(id);
+
     int index = findLevelIndex(s_levels, id);
 
     if (index < 0) {
@@ -934,6 +1495,25 @@ void prefetchNextLevel(GJGameLevel* current) {
     if (auto next = firstUnbeaten(s_levels, index + 1)) {
         LevelPrefetcher::start(next);
         return;
+    }
+
+    // Found earlier by the background search
+    if (s_aheadFromID == id) {
+        if (s_aheadState == AheadState::Found && s_aheadLevel) {
+            LevelPrefetcher::start(s_aheadLevel);
+            return;
+        }
+
+        if (s_aheadState == AheadState::NoMore) {
+            return;
+        }
+    }
+
+    // Already searching for this level
+    if (auto running = NextPageLoader::current()) {
+        if (running->m_fromID == id) {
+            return;
+        }
     }
 
     // On a later page: look for it quietly in the background
@@ -1052,7 +1632,23 @@ class $modify(NextLevelCell, LevelCell) {
 };
 
 // ============================================================
-//  When a level starts: preload the next one
+//  The game answers about an upload of the auto comment
+// ============================================================
+
+class $modify(NextLevelShareComment, ShareCommentLayer) {
+    void uploadActionFinished(int id, int response) {
+        ShareCommentLayer::uploadActionFinished(id, response);
+        onCommentLayerAnswered(this);
+    }
+
+    void uploadActionFailed(int id, int response) {
+        ShareCommentLayer::uploadActionFailed(id, response);
+        onCommentLayerAnswered(this);
+    }
+};
+
+// ============================================================
+//  When a level starts / is left
 // ============================================================
 
 class $modify(NextLevelPlayLayer, PlayLayer) {
@@ -1061,9 +1657,16 @@ class $modify(NextLevelPlayLayer, PlayLayer) {
             return false;
         }
 
+        s_completedID = 0;
+
         prefetchNextLevel(level);
 
         return true;
+    }
+
+    void onQuit() {
+        handleLeavingLevel(this);
+        PlayLayer::onQuit();
     }
 };
 
@@ -1268,7 +1871,15 @@ class $modify(NextLevelEndLayer, EndLevelLayer) {
             return;
         }
 
+        // Practice mode / start position: not a real completion, no button
+        if (isPracticeOrStartPos(m_playLayer)) {
+            return;
+        }
+
         int currentID = current->m_levelID.value();
+
+        // This level was really beaten (used for deleting it afterwards)
+        s_completedID = currentID;
 
         // A leftover search from an earlier level must not block this one
         NextPageLoader::cancelStale(currentID);
@@ -1383,6 +1994,11 @@ class $modify(NextLevelPauseLayer, PauseLayer) {
 
         // Only for the levels the mod is meant for (online, rated)
         if (!featureAllowed(playLayer->m_level)) {
+            return;
+        }
+
+        // Practice mode / start position: no button, no key
+        if (isPracticeOrStartPos(playLayer)) {
             return;
         }
 
