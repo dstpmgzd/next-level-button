@@ -5,53 +5,20 @@
 	},
 	"id": "mymods.nextlevelbutton",
 	"name": "Next Level Button",
-	"version": "v1.3.0",
+	"version": "v1.4.0",
 	"developer": "Me",
 	"description": "Adds a Next Level button to the level complete screen and the pause menu",
 	"settings": {
+		"title-keys": {
+			"type": "title",
+			"name": "Keys"
+		},
 		"next-level-key": {
 			"type": "keybind",
 			"name": "Next level key",
 			"description": "Press this key on the level complete screen to do the same as the Next Level button.",
 			"default": "N",
 			"category": "gameplay"
-		},
-		"like-level": {
-			"type": "bool",
-			"name": "Like the level",
-			"description": "Like the level you just beat when you use the Next Level button on the level complete screen.",
-			"default": true
-		},
-		"start-immediately": {
-			"type": "bool",
-			"name": "Start the level immediately",
-			"description": "After pressing Next, start the next level right away instead of opening its page.",
-			"default": false
-		},
-		"button-style": {
-			"type": "string",
-			"name": "Button style",
-			"description": "How the Next button looks on the level complete screen. None = no button, use the key only.",
-			"default": "Icon",
-			"one-of": ["Icon", "Text", "None"]
-		},
-		"prefetch-next": {
-			"type": "bool",
-			"name": "Preload next level",
-			"description": "While you play, find the next unbeaten level of the list (even on a later page) and download it and its songs in the background.",
-			"default": true
-		},
-		"rated-only": {
-			"type": "bool",
-			"name": "Only rated levels",
-			"description": "The buttons and keys work only on rated levels (with stars or moons), and unrated levels are skipped when looking for the next level.",
-			"default": true
-		},
-		"pause-button": {
-			"type": "bool",
-			"name": "Button in the pause menu",
-			"description": "Show the Next button in the pause menu.",
-			"default": true
 		},
 		"pause-next-key": {
 			"type": "keybind",
@@ -66,6 +33,85 @@
 			"description": "Press this key on a level page to start the level (like the Space key).",
 			"default": "P",
 			"category": "gameplay"
+		},
+
+		"title-buttons": {
+			"type": "title",
+			"name": "Buttons and behavior"
+		},
+		"button-style": {
+			"type": "string",
+			"name": "Button style",
+			"description": "How the Next button looks on the level complete screen. None = no button, use the key only.",
+			"default": "Icon",
+			"one-of": ["Icon", "Text", "None"]
+		},
+		"pause-button": {
+			"type": "bool",
+			"name": "Button in the pause menu",
+			"description": "Show the Next button in the pause menu.",
+			"default": true
+		},
+		"start-immediately": {
+			"type": "bool",
+			"name": "Start the level immediately",
+			"description": "After pressing Next, start the next level right away instead of opening its page.",
+			"default": false
+		},
+		"rated-only": {
+			"type": "bool",
+			"name": "Only rated levels",
+			"description": "The buttons and keys work only on rated levels (with stars or moons), and unrated levels are skipped when looking for the next level.",
+			"default": true
+		},
+		"prefetch-next": {
+			"type": "bool",
+			"name": "Preload next level",
+			"description": "While you play, find the next unbeaten level of the list (even on a later page) and download it and its songs in the background.",
+			"default": true
+		},
+
+		"title-after": {
+			"type": "title",
+			"name": "After you beat a level (when you press Next)"
+		},
+		"like-level": {
+			"type": "bool",
+			"name": "Like the level",
+			"description": "Like the level you just beat.",
+			"default": true
+		},
+		"rate-level": {
+			"type": "bool",
+			"name": "Rate the level (random vote)",
+			"description": "Give the level a random difficulty vote from 1 to 10 (once per level). Random votes add some noise to the difficulty rating other players see.",
+			"default": false
+		},
+		"auto-comment": {
+			"type": "bool",
+			"name": "Auto comment",
+			"description": "Post the comment below on the level you just beat. You must be logged in. Posting the same comment under every level may look like spam.",
+			"default": false
+		},
+		"comment-text": {
+			"type": "string",
+			"name": "Comment text",
+			"description": "Up to 100 characters. {stars} = number of stars of the level, {name} = level name, {id} = level ID. For the emotes from update 2.209 write :name: (open the emote picker in a normal comment and copy what it inserts).",
+			"default": "gg",
+			"enable-if": "auto-comment",
+			"enable-if-description": "Turn on \"Auto comment\" first."
+		},
+		"delete-level": {
+			"type": "bool",
+			"name": "Delete the level afterwards",
+			"description": "After you leave a beaten level, delete it from your downloaded (saved) levels.",
+			"default": false
+		},
+		"delete-music": {
+			"type": "bool",
+			"name": "Delete the music afterwards",
+			"description": "After you leave a beaten level, delete its custom songs from the disk (songs needed by the next level are kept).",
+			"default": false
 		}
 	}
 }
