@@ -1,4 +1,5 @@
 #include <Geode/Geode.hpp>
+#include <Geode/loader/ModEvent.hpp>
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/modify/LevelBrowserLayer.hpp>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <string>
@@ -79,7 +81,8 @@ public:
 // ============================================================
 
 GJSearchObject* s_search = nullptr;   // null for lists we can't page through
-CCArray* s_levels = nullptr;
+CCArray* s_levels = nullptr;          // the levels of the current page
+std::vector<int> s_listIDs;           // all level IDs of a level list (in order)
 
 // ============================================================
 //  Result of the background search for a level on a later page
@@ -93,6 +96,7 @@ enum class AheadState {
 
 AheadState s_aheadState = AheadState::None;
 int s_aheadFromID = 0;                // the level this result belongs to
+bool s_aheadIdMode = false;           // found by going through a level list
 GJGameLevel* s_aheadLevel = nullptr;
 GJSearchObject* s_aheadPage = nullptr;
 CCArray* s_aheadLevels = nullptr;
@@ -100,6 +104,7 @@ CCArray* s_aheadLevels = nullptr;
 void clearAhead() {
     s_aheadState = AheadState::None;
     s_aheadFromID = 0;
+    s_aheadIdMode = false;
     keepOnly<GJGameLevel>(s_aheadLevel, nullptr);
     keepOnly<GJSearchObject>(s_aheadPage, nullptr);
     keepOnly<CCArray>(s_aheadLevels, nullptr);
@@ -108,9 +113,37 @@ void clearAhead() {
 // From now on the page of the found level is "the list the player is in"
 void commitAhead() {
     if (s_aheadPage && s_aheadLevels) {
-        keepOnly(s_search, s_aheadPage);
+        if (s_aheadIdMode) {
+            // Level lists are paged by their IDs, not by a search
+            keepOnly<GJSearchObject>(s_search, nullptr);
+        } else {
+            keepOnly(s_search, s_aheadPage);
+        }
+
         keepOnly(s_levels, s_aheadLevels);
     }
+}
+
+// ============================================================
+//  Messages: only one at a time
+// ============================================================
+
+FLAlertLayer* s_message = nullptr;
+
+void showMessage(char const* title, char const* text) {
+    // A message is still on the screen: don't stack another one on it
+    if (s_message && s_message->getParent()) {
+        return;
+    }
+
+    auto layer = FLAlertLayer::create(title, text, "OK");
+
+    if (!layer) {
+        return;
+    }
+
+    keepOnly(s_message, layer);
+    layer->show();
 }
 
 // ============================================================
@@ -256,8 +289,57 @@ GJGameLevel* findNextTarget(int currentID) {
     return nullptr;
 }
 
-void showMessage(char const* title, char const* text) {
-    FLAlertLayer::create(title, text, "OK")->show();
+// Can the list we are in be continued on later pages?
+bool canPage() {
+    return s_search != nullptr || !s_listIDs.empty();
+}
+
+// Level list: where the next part of the list starts (right after the
+// last level of the current page)
+size_t listStartIndex() {
+    size_t start = 0;
+
+    if (!s_levels) {
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < s_levels->count(); i++) {
+        auto level = typeinfo_cast<GJGameLevel*>(s_levels->objectAtIndex(i));
+
+        if (!level) {
+            continue;
+        }
+
+        auto found = std::find(
+            s_listIDs.begin(),
+            s_listIDs.end(),
+            level->m_levelID.value()
+        );
+
+        if (found != s_listIDs.end()) {
+            start = std::max(
+                start,
+                static_cast<size_t>(found - s_listIDs.begin()) + 1
+            );
+        }
+    }
+
+    return start;
+}
+
+// The levels the server returned, put in the order of `order` (IDs)
+CCArray* sortByIds(CCArray* levels, std::vector<int> const& order) {
+    auto sorted = CCArray::create();
+
+    for (int id : order) {
+        int index = findLevelIndex(levels, id);
+
+        if (index >= 0) {
+            sorted->addObject(levels->objectAtIndex(static_cast<unsigned int>(index)));
+        }
+    }
+
+    return sorted;
 }
 
 // ============================================================
@@ -813,6 +895,12 @@ public:
     bool m_finished = false;
     Done m_done;             // empty while searching in the background
 
+    // Level lists: levels are asked for by their IDs, ten at a time
+    bool m_idMode = false;
+    std::vector<int> m_ids;
+    size_t m_nextIdIndex = 0;
+    std::vector<int> m_chunk;
+
     ~NextPageLoader() {
         if (m_page) {
             m_page->release();
@@ -836,25 +924,26 @@ public:
         }
     }
 
-    // Starts with the page that comes right after `lastPage`.
+    // Starts with the page that comes right after `lastPage` (a normal
+    // list), or - if `ids` is not empty - with the levels of a level list
+    // that come from position `startIndex`.
     // An empty `done` means: search quietly in the background.
-    static void start(GJSearchObject* lastPage, int fromID, Done done, int maxPages) {
+    static void start(
+        GJSearchObject* lastPage,
+        std::vector<int> ids,
+        size_t startIndex,
+        int fromID,
+        Done done,
+        int maxPages
+    ) {
         // Only one search at a time
         cancelCurrent();
 
-        if (!lastPage) {
+        bool idMode = !ids.empty();
+
+        if (!idMode && !lastPage) {
             if (done) {
                 done(nullptr, LoadResult::NoMore);
-            }
-
-            return;
-        }
-
-        auto firstPage = lastPage->getPageObject(lastPage->m_page + 1);
-
-        if (!firstPage) {
-            if (done) {
-                done(nullptr, LoadResult::Failed);
             }
 
             return;
@@ -863,6 +952,27 @@ public:
         auto loader = new NextPageLoader();
         loader->m_fromID = fromID;
         loader->m_pagesLeft = maxPages;
+        loader->m_idMode = idMode;
+
+        if (idMode) {
+            loader->m_ids = std::move(ids);
+            loader->m_nextIdIndex = startIndex;
+        } else {
+            keepOnly(loader->m_page, lastPage);
+        }
+
+        auto firstPage = loader->nextPageObject();
+
+        if (!firstPage) {
+            loader->release();
+
+            if (done) {
+                done(nullptr, LoadResult::NoMore);
+            }
+
+            return;
+        }
+
         loader->m_done = std::move(done);
 
         keepOnly(loader->m_page, firstPage);
@@ -870,6 +980,42 @@ public:
         loader->release();
 
         loader->request();
+    }
+
+    // The next page to ask the game for (null when there is none)
+    GJSearchObject* nextPageObject() {
+        if (!m_idMode) {
+            return m_page ? m_page->getPageObject(m_page->m_page + 1) : nullptr;
+        }
+
+        auto stats = GameStatsManager::sharedState();
+
+        m_chunk.clear();
+
+        while (m_nextIdIndex < m_ids.size() && m_chunk.size() < 10) {
+            int id = m_ids[m_nextIdIndex];
+            m_nextIdIndex++;
+
+            if (id > 0 && !stats->hasCompletedOnlineLevel(id)) {
+                m_chunk.push_back(id);
+            }
+        }
+
+        if (m_chunk.empty()) {
+            return nullptr;
+        }
+
+        std::string query;
+
+        for (size_t i = 0; i < m_chunk.size(); i++) {
+            if (i > 0) {
+                query += ",";
+            }
+
+            query += std::to_string(m_chunk[i]);
+        }
+
+        return GJSearchObject::create(SearchType::Type19, query);
     }
 
     // The player pressed Next while a background search was running:
@@ -911,22 +1057,28 @@ public:
 
         this->detach();
 
-        // Empty page: the list has ended
-        if (!levels || levels->count() == 0) {
+        if (m_idMode) {
+            // Back into the order of the level list
+            levels = sortByIds(levels, m_chunk);
+        } else if (!levels || levels->count() == 0) {
+            // Empty page: the list has ended
             this->finish(nullptr, LoadResult::NoMore);
             return;
         }
 
-        if (auto found = firstUnbeaten(levels, 0)) {
-            // Remember the result (it is "committed" when the player jumps)
-            keepOnly(s_aheadPage, m_page);
-            keepOnly(s_aheadLevels, levels);
-            keepOnly(s_aheadLevel, found);
-            s_aheadFromID = m_fromID;
-            s_aheadState = AheadState::Found;
+        if (levels->count() > 0) {
+            if (auto found = firstUnbeaten(levels, 0)) {
+                // Remember the result (it is "committed" when the player jumps)
+                keepOnly(s_aheadPage, m_page);
+                keepOnly(s_aheadLevels, levels);
+                keepOnly(s_aheadLevel, found);
+                s_aheadFromID = m_fromID;
+                s_aheadIdMode = m_idMode;
+                s_aheadState = AheadState::Found;
 
-            this->finish(found, LoadResult::Found);
-            return;
+                this->finish(found, LoadResult::Found);
+                return;
+            }
         }
 
         // Everything here is beaten: try the next page
@@ -937,7 +1089,7 @@ public:
             return;
         }
 
-        auto next = m_page->getPageObject(m_page->m_page + 1);
+        auto next = this->nextPageObject();
 
         if (!next) {
             this->finish(nullptr, LoadResult::NoMore);
@@ -1021,6 +1173,30 @@ public:
     }
 };
 
+// Starts a search for the level after the current page (normal list or
+// level list, whichever the player is in)
+void startPageSearch(int fromID, NextPageLoader::Done done, int maxPages) {
+    if (!s_listIDs.empty()) {
+        NextPageLoader::start(
+            nullptr,
+            s_listIDs,
+            listStartIndex(),
+            fromID,
+            std::move(done),
+            maxPages
+        );
+    } else {
+        NextPageLoader::start(
+            s_search,
+            std::vector<int>{},
+            0,
+            fromID,
+            std::move(done),
+            maxPages
+        );
+    }
+}
+
 // ============================================================
 //  Likes and difficulty votes
 // ============================================================
@@ -1056,6 +1232,11 @@ void likeAndRate(GJGameLevel* level) {
 ShareCommentLayer* s_commentLayer = nullptr;   // the invisible comment window
 std::function<void()> s_afterComment;          // what to do after the comment
 
+// The comment text the player wrote in the editor
+std::string savedCommentText() {
+    return Mod::get()->getSavedValue<std::string>("comment-text", "gg");
+}
+
 void replaceAll(std::string& text, std::string const& from, std::string const& to) {
     if (from.empty()) {
         return;
@@ -1067,6 +1248,12 @@ void replaceAll(std::string& text, std::string const& from, std::string const& t
         text.replace(position, from.size(), to);
         position += to.size();
     }
+}
+
+// Replaces {name} and [name] in a text
+void replaceToken(std::string& text, std::string const& name, std::string const& value) {
+    replaceAll(text, "{" + name + "}", value);
+    replaceAll(text, "[" + name + "]", value);
 }
 
 // Cuts a UTF-8 text to at most `maxChars` characters
@@ -1087,13 +1274,17 @@ std::string truncateUtf8(std::string const& text, size_t maxChars) {
     return text;
 }
 
-// The comment from the settings, with {stars}, {name} and {id} filled in
+// The saved comment with the placeholders filled in
 std::string buildCommentText(GJGameLevel* level) {
-    std::string text = Mod::get()->getSettingValue<std::string>("comment-text");
+    std::string text = savedCommentText();
 
-    replaceAll(text, "{stars}", std::to_string(levelStars(level)));
-    replaceAll(text, "{name}", level->m_levelName);
-    replaceAll(text, "{id}", std::to_string(level->m_levelID.value()));
+    auto stats = GameStatsManager::sharedState();
+
+    replaceToken(text, "stars", std::to_string(levelStars(level)));
+    replaceToken(text, "mystars", std::to_string(stats->getStat("6")));
+    replaceToken(text, "mymoons", std::to_string(stats->getStat("28")));
+    replaceToken(text, "name", level->m_levelName);
+    replaceToken(text, "id", std::to_string(level->m_levelID.value()));
 
     // Remove spaces at both ends
     auto begin = text.find_first_not_of(" \t\r\n");
@@ -1112,13 +1303,8 @@ void finishComment() {
     auto next = std::move(s_afterComment);
     s_afterComment = nullptr;
 
-    if (s_commentLayer) {
-        ShareCommentLayer* layer = s_commentLayer;
-        s_commentLayer = nullptr;
-
-        // Released at the end of the frame, so the game can still use it now
-        layer->autorelease();
-    }
+    // The window itself is released later (see startComment)
+    s_commentLayer = nullptr;
 
     if (next) {
         next();
@@ -1156,21 +1342,29 @@ bool startComment(GJGameLevel* level, std::function<void()> then) {
     layer->m_percent = 100;
     layer->updatePercentLabel();
 
-    log::info("Next Level Button: posting a comment on level {}", id);
+    log::info("Next Level Button: posting a comment on level {}: {}", id, text);
 
     // The same as pressing the "Post" button
     layer->onShare(nullptr);
 
-    // The game did not start an upload (for example: you are not logged in)
-    if (!layer->m_uploadPopup) {
-        log::warn("Next Level Button: the game did not start posting the comment");
-        finishComment();
-        return true;
+    bool uploadStarted = layer->m_uploadPopup != nullptr;
+
+    // The window and its "uploading" popup stay alive for a while, because
+    // the game may still talk to them after the player left the level
+    Ref<UploadActionPopup> popup = layer->m_uploadPopup;
+
+    DelayedCall::run(60.f, [layer, popup]() {
+        layer->release();
+    });
+
+    if (!uploadStarted) {
+        log::warn("Next Level Button: the game did not show an upload popup");
     }
 
     // If the game never answers, go on anyway
-    DelayedCall::run(12.f, [layer]() {
+    DelayedCall::run(uploadStarted ? 12.f : 3.f, [layer]() {
         if (s_commentLayer == layer) {
+            log::warn("Next Level Button: the comment did not get an answer in time");
             finishComment();
         }
     });
@@ -1178,11 +1372,50 @@ bool startComment(GJGameLevel* level, std::function<void()> then) {
     return true;
 }
 
-// Called by the hook below when the game answered about an upload
-void onCommentLayerAnswered(ShareCommentLayer* layer) {
+// Called by the hooks below when the game answered about an upload
+void onCommentLayerAnswered(ShareCommentLayer* layer, char const* what, int response) {
     if (layer && layer == s_commentLayer) {
+        log::info("Next Level Button: the comment {} (response {})", what, response);
         finishComment();
     }
+}
+
+// ---------- The comment editor (in the mod settings) ----------
+
+// Opens the game's own comment window; "Post" saves the text instead
+// of posting it
+void openCommentEditor() {
+    auto layer = ShareCommentLayer::create(
+        "Auto comment",
+        100,
+        CommentType::Level,
+        0,
+        "Press Post to save. {stars} {mystars} {mymoons} {name} {id}"
+    );
+
+    if (!layer) {
+        return;
+    }
+
+    layer->setID("comment-editor"_spr);
+
+    if (layer->m_commentInput) {
+        layer->m_commentInput->setString(savedCommentText());
+    }
+
+    layer->show();
+}
+
+void saveEditedComment(ShareCommentLayer* layer) {
+    if (!layer || !layer->m_commentInput) {
+        return;
+    }
+
+    std::string text = layer->m_commentInput->getString();
+
+    Mod::get()->setSavedValue<std::string>("comment-text", text);
+
+    Notification::create("Auto comment saved", NotificationIcon::Success)->show();
 }
 
 // ============================================================
@@ -1348,7 +1581,7 @@ void navigateToNext(PlayLayer* playLayerPtr) {
     }
 
     // A list we can't page through (for example Level Grind)
-    if (!s_search) {
+    if (!canPage()) {
         showMessage(
             "Next Level",
             "There are no more unbeaten levels on this page of the list. "
@@ -1418,7 +1651,7 @@ void navigateToNext(PlayLayer* playLayerPtr) {
         }
     }
 
-    NextPageLoader::start(s_search, currentID, done, 30);
+    startPageSearch(currentID, done, 30);
 }
 
 // completed: true on the level complete screen, false in the pause menu
@@ -1517,13 +1750,13 @@ void prefetchNextLevel(GJGameLevel* current) {
     }
 
     // On a later page: look for it quietly in the background
-    if (s_search) {
-        NextPageLoader::start(s_search, id, nullptr, 10);
+    if (canPage()) {
+        startPageSearch(id, nullptr, 10);
     }
 }
 
 // ============================================================
-//  Lists made by other mods (for example Level Grind)
+//  Lists made by other mods (and level lists)
 // ============================================================
 
 // All level cells below a node, in tree order
@@ -1543,13 +1776,25 @@ void collectCells(CCNode* node, std::vector<LevelCell*>& out) {
     }
 }
 
-// Called when a level cell is clicked: remembers the levels shown next
-// to it as "the list the player is in"
+// Called when a level cell is clicked: if the list is not remembered yet,
+// remembers the levels shown next to the clicked one
 void captureCustomList(LevelCell* clicked) {
-    // The game's own browser is remembered elsewhere (it can page)
+    if (!clicked->m_level) {
+        return;
+    }
+
+    // Already remembered by the game's own browser hook
+    if (findLevelIndex(s_levels, clicked->m_level->m_levelID.value()) >= 0) {
+        return;
+    }
+
+    // Is this a level list? Then we also know all its level IDs
+    LevelListLayer* listLayer = nullptr;
+
     for (CCNode* parent = clicked->getParent(); parent; parent = parent->getParent()) {
-        if (typeinfo_cast<LevelBrowserLayer*>(parent)) {
-            return;
+        if (auto found = typeinfo_cast<LevelListLayer*>(parent)) {
+            listLayer = found;
+            break;
         }
     }
 
@@ -1596,6 +1841,12 @@ void captureCustomList(LevelCell* clicked) {
 
     keepOnly(s_levels, array);
     keepOnly<GJSearchObject>(s_search, nullptr);
+
+    s_listIDs.clear();
+
+    if (listLayer && listLayer->m_levelList) {
+        s_listIDs = listLayer->m_levelList->m_levels;
+    }
 }
 
 } // namespace
@@ -1608,7 +1859,7 @@ class $modify(NextLevelBrowserLayer, LevelBrowserLayer) {
     void setupLevelBrowser(CCArray* items) {
         LevelBrowserLayer::setupLevelBrowser(items);
 
-        if (!items || items->count() == 0 || !m_searchObject) {
+        if (!items || items->count() == 0) {
             return;
         }
 
@@ -1619,8 +1870,27 @@ class $modify(NextLevelBrowserLayer, LevelBrowserLayer) {
             return;
         }
 
+        // A level list (the game's "lists" feature)
+        if (auto listLayer = typeinfo_cast<LevelListLayer*>(this)) {
+            keepOnly<GJSearchObject>(s_search, nullptr);
+            keepOnly(s_levels, items);
+
+            s_listIDs.clear();
+
+            if (listLayer->m_levelList) {
+                s_listIDs = listLayer->m_levelList->m_levels;
+            }
+
+            return;
+        }
+
+        if (!m_searchObject) {
+            return;
+        }
+
         keepOnly(s_search, m_searchObject);
         keepOnly(s_levels, items);
+        s_listIDs.clear();
     }
 };
 
@@ -1632,18 +1902,29 @@ class $modify(NextLevelCell, LevelCell) {
 };
 
 // ============================================================
-//  The game answers about an upload of the auto comment
+//  The comment window: the editor, and the answers about uploads
 // ============================================================
 
 class $modify(NextLevelShareComment, ShareCommentLayer) {
+    // In the editor "Post" saves the text instead of posting it
+    void onShare(CCObject* sender) {
+        if (this->getID() == "comment-editor"_spr) {
+            saveEditedComment(this);
+            this->onClose(nullptr);
+            return;
+        }
+
+        ShareCommentLayer::onShare(sender);
+    }
+
     void uploadActionFinished(int id, int response) {
         ShareCommentLayer::uploadActionFinished(id, response);
-        onCommentLayerAnswered(this);
+        onCommentLayerAnswered(this, "was posted", response);
     }
 
     void uploadActionFailed(int id, int response) {
         ShareCommentLayer::uploadActionFailed(id, response);
-        onCommentLayerAnswered(this);
+        onCommentLayerAnswered(this, "failed", response);
     }
 };
 
@@ -2057,3 +2338,135 @@ class $modify(NextLevelPauseLayer, PauseLayer) {
         goToNextLevel(PlayLayer::get(), false);
     }
 };
+
+// ============================================================
+//  A setting with a button that opens the comment editor
+// ============================================================
+
+class CommentEditorSetting : public SettingV3 {
+public:
+    static Result<std::shared_ptr<SettingV3>> parse(
+        std::string key,
+        std::string modID,
+        matjson::Value const& json
+    ) {
+        auto setting = std::make_shared<CommentEditorSetting>();
+
+        auto result = setting->parseBaseProperties(key, modID, json);
+
+        if (result.isErr()) {
+            return geode::Err(result.unwrapErr());
+        }
+
+        return geode::Ok(std::static_pointer_cast<SettingV3>(setting));
+    }
+
+    // This setting has no value of its own (the text is saved separately)
+    bool load(matjson::Value const&) override {
+        return true;
+    }
+
+    bool save(matjson::Value&) const override {
+        return true;
+    }
+
+    bool isDefaultValue() const override {
+        return true;
+    }
+
+    void reset() override {}
+
+    SettingNodeV3* createNode(float width) override;
+};
+
+class CommentEditorNode : public SettingNodeV3 {
+protected:
+    CCMenuItemSpriteExtra* m_button = nullptr;
+
+    bool init(std::shared_ptr<CommentEditorSetting> setting, float width) {
+        if (!SettingNodeV3::init(setting, width)) {
+            return false;
+        }
+
+        auto sprite = ButtonSprite::create(
+            "Edit",
+            50,
+            true,
+            "bigFont.fnt",
+            "GJ_button_01.png",
+            26.f,
+            0.6f
+        );
+
+        if (!sprite) {
+            return false;
+        }
+
+        m_button = CCMenuItemSpriteExtra::create(
+            sprite,
+            this,
+            menu_selector(CommentEditorNode::onEdit)
+        );
+
+        this->getButtonMenu()->addChild(m_button);
+        this->getButtonMenu()->updateLayout();
+
+        this->updateState(nullptr);
+
+        return true;
+    }
+
+    void updateState(CCNode* invoker) override {
+        SettingNodeV3::updateState(invoker);
+
+        if (m_button) {
+            m_button->setEnabled(this->getSetting()->shouldEnable());
+        }
+    }
+
+    void onEdit(CCObject*) {
+        openCommentEditor();
+    }
+
+    void onCommit() override {}
+
+    void onResetToDefault() override {}
+
+public:
+    bool hasUncommittedChanges() const override {
+        return false;
+    }
+
+    bool hasNonDefaultValue() const override {
+        return false;
+    }
+
+    static CommentEditorNode* create(
+        std::shared_ptr<CommentEditorSetting> setting,
+        float width
+    ) {
+        auto ret = new CommentEditorNode();
+
+        if (ret->init(std::move(setting), width)) {
+            ret->autorelease();
+            return ret;
+        }
+
+        delete ret;
+        return nullptr;
+    }
+};
+
+SettingNodeV3* CommentEditorSetting::createNode(float width) {
+    return CommentEditorNode::create(
+        std::static_pointer_cast<CommentEditorSetting>(this->shared_from_this()),
+        width
+    );
+}
+
+$on_mod(Loaded) {
+    (void)Mod::get()->registerCustomSettingType(
+        "comment-editor",
+        &CommentEditorSetting::parse
+    );
+}
