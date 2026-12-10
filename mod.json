@@ -5,7 +5,7 @@
 	},
 	"id": "mymods.nextlevelbutton",
 	"name": "Next Level Button",
-	"version": "v1.4.0",
+	"version": "v1.5.0",
 	"developer": "Me",
 	"description": "Adds a Next Level button to the level complete screen and the pause menu",
 	"settings": {
@@ -90,14 +90,13 @@
 		"auto-comment": {
 			"type": "bool",
 			"name": "Auto comment",
-			"description": "Post the comment below on the level you just beat. You must be logged in. Posting the same comment under every level may look like spam.",
+			"description": "Post your comment (set below) on the level you just beat. You must be logged in. Posting the same comment under every level may look like spam.",
 			"default": false
 		},
-		"comment-text": {
-			"type": "string",
+		"comment-editor": {
+			"type": "custom:comment-editor",
 			"name": "Comment text",
-			"description": "Up to 100 characters. {stars} = number of stars of the level, {name} = level name, {id} = level ID. For the emotes from update 2.209 write :name: (open the emote picker in a normal comment and copy what it inserts).",
-			"default": "gg",
+			"description": "Opens the game's comment window (with the emote button). Write the text and press Post: it is only saved, not posted. Placeholders: {stars} stars of the level, {mystars} your total stars, {mymoons} your moons, {name} level name, {id} level ID.",
 			"enable-if": "auto-comment",
 			"enable-if-description": "Turn on \"Auto comment\" first."
 		},
